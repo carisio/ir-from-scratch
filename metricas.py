@@ -1,8 +1,5 @@
 import pandas as pd
 import math
-import matplotlib.pyplot as plt
-import seaborn as sns
-import numpy as np
 
 def precisao_recall(docs_retornados, docs_relevantes, k=None):
     """
@@ -20,28 +17,51 @@ def precisao_recall(docs_retornados, docs_relevantes, k=None):
     """
     if k is None:
         k = len(docs_retornados)
-    docs_retornados_em_k = docs_retornados[:k]
-    docs_retornados_em_k_relevantes = set(docs_retornados_em_k) & set(docs_relevantes)
+    docs_retornados_em_k = list(docs_retornados)[:k]
+    docs_relevantes = set(docs_relevantes)
+    docs_retornados_em_k_relevantes = set(docs_retornados_em_k) & docs_relevantes
 
     precisao = len(docs_retornados_em_k_relevantes)/max(k, 1)
     recall = 0 if len(docs_relevantes) == 0 else len(docs_retornados_em_k_relevantes)/len(docs_relevantes)
 
     return precisao, recall
 
-def mrr(docs_retornados, docs_relevantes):
+def mrr(docs_retornados, docs_relevantes, k=None):
     """
         Calcula o MRR (Mean Reciprocal Rank) para uma query.
 
         docs_retornados -- Objeto Series contendo os documentos retornados ORDENADOS
         docs_relevantes -- Objeto Series contendo os documentos relevantes
     """
-    mrr_score = 0.0
-    set_docs_relevantes = set(docs_relevantes)
-    for i in range(len(docs_retornados)):
-        if docs_retornados.iloc[i] in set_docs_relevantes:
-            mrr_score = 1.0 / (i+1) # Soma com 1 pois a posição começa em 1 e i começa em 0.
-            break
-    return mrr_score
+    if k is None:
+        k = len(docs_retornados)
+        
+    relevantes = set(docs_relevantes)
+    for rank, documento in enumerate(list(docs_retornados)[:k], start=1):
+        if documento in relevantes:
+            return 1.0 / rank
+    return 0.0
+
+
+def average_precision_at_k(docs_retornados, docs_relevantes, k):
+    """Calcula AP@k, dividindo pelo total de documentos relevantes da query.
+
+    O MAP@k é a média dos valores AP@k de todas as queries.
+    """
+    relevantes = set(docs_relevantes)
+    if not relevantes:
+        return 0.0
+
+    encontrados = set()
+    soma_precisoes = 0.0
+    acertos = 0
+    for rank, documento in enumerate(list(docs_retornados)[:k], start=1):
+        if documento in relevantes and documento not in encontrados:
+            encontrados.add(documento)
+            acertos += 1
+            soma_precisoes += acertos / rank
+
+    return soma_precisoes / len(relevantes)
 
 def dcg(doc_retornados, doc_relevantes, k=None, debug=True, truncar_score=True):
     """
@@ -62,7 +82,7 @@ def dcg(doc_retornados, doc_relevantes, k=None, debug=True, truncar_score=True):
         rel = doc_relevantes.get(doc_id, 0)
         # Cálculo do ganho. Aproximação trec_eval usa diretamente a relevância
         gain = rel if not truncar_score else int(rel)
-        dcg_i = gain/(math.log(rank + 1, 2))
+        dcg_i = gain / math.log2(rank + 1)
         dcg += dcg_i
         if debug:
             print(doc_id, rank, dcg_i)
@@ -83,22 +103,12 @@ def idcg(doc_retornados, doc_relevantes, k=None, debug=True, truncar_score=True)
         debug -- Indica se é pra imprimir o cálculo intermediário
         truncar_score -- Se True, trunca o score para inteiro
     """
-    # Cria uma lista de tuplas (doc_id, relevância, posição original na lista de retornados)
-    # para todos os documentos relevantes
-    # A posição original só é usada para desempate, portanto, ela segue a ordem de doc_retornados
-    docs_com_relevancia = [
-        (doc, 
-        doc_relevantes.get(doc, 0), # Nem precisava de get, pois certamente existe
-        doc_retornados.index(doc) if doc in doc_retornados else len(doc_retornados))
-        for doc in doc_relevantes.keys()
-    ]
-
-    # Ordena os documentos primeiro pela relevância (decrescente) e depois pela posição original (crescente)
-    # Isso garante que, em caso de empate na relevância, o documento que apareceu primeiro em doc_retornados ganhe
-    docs_ordenados = sorted(docs_com_relevancia, key=lambda x: (-x[1], x[2]))
-
-    # Extrai apenas os doc_ids da lista ordenada
-    doc_retornados_ideal = [doc[0] for doc in docs_ordenados]
+    # Em um ranking ideal, basta ordenar os documentos por relevância.
+    doc_retornados_ideal = sorted(
+        doc_relevantes,
+        key=lambda documento: doc_relevantes[documento],
+        reverse=True,
+    )
 
     return dcg(doc_retornados_ideal, doc_relevantes, k, debug, truncar_score)
 
@@ -118,7 +128,6 @@ def ndcg(resultado_pesquisa, qrels, col_resultado_doc_key, col_qrels_doc_key, co
         debug -- Indica se é pra imprimir o cálculo intermediário
         truncar_score -- Se True, trunca o score para inteiro
     """
-    # Converte os pandas para lista de doc_retornados e dict de doc_relevantes por score:
     doc_retornados = resultado_pesquisa[col_resultado_doc_key].tolist()
     doc_relevantes = dict(zip(qrels[col_qrels_doc_key], qrels[col_qrels_score]))
 
@@ -126,7 +135,7 @@ def ndcg(resultado_pesquisa, qrels, col_resultado_doc_key, col_qrels_doc_key, co
     idcg_val = idcg(doc_retornados, doc_relevantes, k, debug, truncar_score)
     return 0 if idcg_val == 0 else dcg_val/idcg_val
 
-def metricas(resultado_pesquisa, qrels, 
+def metricas(resultado_pesquisa, qrels,
              col_resultado_query_key="QUERY_KEY",
              col_resultado_doc_key="DOC_KEY",
              col_resultado_rank="RANK",
@@ -151,39 +160,74 @@ def metricas(resultado_pesquisa, qrels,
         col_qrels_doc_key -- indica a KEY de um documento associado a query.
         col_qrels_score -- indica a relevância do documento para aquela query. Quanto maior, mais relevante.
     """
-    # Extrai as queries que devem ser analisadas. Se tiver query no resultado que não 
-    # está no qrels, ela não será avaliada.
-    query_keys = qrels.QUERY_KEY.unique()
-    
-    # Remove do qrels os resultados cujo score é 0
+    # Mantém as queries originais, inclusive as que só têm documentos não relevantes.
+    query_keys = qrels[col_qrels_query_key].unique()
+
+    # Remove do qrels os resultados cujo score é 0.
     qrels = qrels[qrels[col_qrels_score] > 0]
 
-    # O TREC_EVAL considera as relevâncias truncadas
+    # Mantém a regra de truncamento usada pelo TREC_EVAL.
     if truncar_score:
-        qrels = qrels[qrels[col_qrels_score].astype(float).apply(int) > 0]
+        qrels = qrels[qrels[col_qrels_score].astype(float).astype(int) > 0]
 
     precisao_em_k = {valor_k: [0]*len(query_keys) for valor_k in k}
     recall_em_k = {valor_k: [0]*len(query_keys) for valor_k in k}
     ndcg_em_k = {valor_k: [0]*len(query_keys) for valor_k in k}
+    mrr_em_k = {valor_k: [0]*len(query_keys) for valor_k in k}
+    ap_em_k = {valor_k: [0]*len(query_keys) for valor_k in k}
     mrr_calculados = [0]*len(query_keys)
 
+    # Agrupa uma vez para evitar filtrar os DataFrames inteiros para cada query.
+    resultados_por_query = {
+        query: grupo.sort_values(by=col_resultado_rank)
+        for query, grupo in resultado_pesquisa.groupby(col_resultado_query_key)
+    }
+    qrels_por_query = {
+        query: grupo
+        for query, grupo in qrels.groupby(col_qrels_query_key)
+    }
+
     for i_q_key, q_key in enumerate(query_keys):
-        # Extrai o resultado e o qrels para a query que irá ser analisada
-        resultado_para_query = resultado_pesquisa[resultado_pesquisa[col_resultado_query_key] == q_key]
-        qrels_para_query = qrels[qrels[col_qrels_query_key] == q_key]
-        
-        # Pega os docs retornados (ordenados de acordo com a posição deles na pesquisa, em ordem crescente - Rank 1 para cima)
-        # e os docs relevantes.
-        resultado_para_query = resultado_para_query.sort_values(by=col_resultado_rank)
-        docs_retornados = resultado_para_query[col_resultado_doc_key]
-        docs_relevantes = qrels_para_query[col_qrels_doc_key]
+        resultado_para_query = resultados_por_query.get(q_key)
+        qrels_para_query = qrels_por_query.get(q_key)
+        docs_retornados = (
+            [] if resultado_para_query is None
+            else resultado_para_query[col_resultado_doc_key].tolist()
+        )
+        docs_relevantes = (
+            [] if qrels_para_query is None
+            else qrels_para_query[col_qrels_doc_key].tolist()
+        )
+        documentos_relevantes = set(docs_relevantes)
+        relevancias = (
+            {} if qrels_para_query is None
+            else dict(zip(qrels_para_query[col_qrels_doc_key], qrels_para_query[col_qrels_score]))
+        )
+
+        primeiro_relevante = next(
+            (rank for rank, documento in enumerate(docs_retornados, start=1)
+             if documento in documentos_relevantes),
+            None,
+        )
 
         for valor_k in k:
             p_em_k, r_em_k = precisao_recall(docs_retornados, docs_relevantes, valor_k)
             precisao_em_k[valor_k][i_q_key] = p_em_k
             recall_em_k[valor_k][i_q_key] = r_em_k
-            ndcg_em_k[valor_k][i_q_key] = ndcg(resultado_para_query, qrels_para_query, col_resultado_doc_key, col_qrels_doc_key, col_qrels_score, valor_k, debug, truncar_score)
-        mrr_calculados[i_q_key] = mrr(docs_retornados, docs_relevantes)
+            dcg_val = dcg(docs_retornados, relevancias, valor_k, debug, truncar_score)
+            idcg_val = idcg(docs_retornados, relevancias, valor_k, debug, truncar_score)
+            ndcg_em_k[valor_k][i_q_key] = 0 if idcg_val == 0 else dcg_val / idcg_val
+            mrr_em_k[valor_k][i_q_key] = (
+                1.0 / primeiro_relevante
+                if primeiro_relevante is not None and primeiro_relevante <= valor_k
+                else 0.0
+            )
+            ap_em_k[valor_k][i_q_key] = average_precision_at_k(
+                docs_retornados, docs_relevantes, valor_k
+            )
+        mrr_calculados[i_q_key] = (
+            0.0 if primeiro_relevante is None else 1.0 / primeiro_relevante
+        )
 
     pd_metricas = pd.DataFrame({'QUERY_KEY': query_keys})
 
@@ -194,7 +238,11 @@ def metricas(resultado_pesquisa, qrels,
         pd_metricas[f'R@{valor_k}'] = recall_em_k[valor_k]
     for valor_k in k:
         pd_metricas[f'nDCG@{valor_k}'] = ndcg_em_k[valor_k]
-    # MRR não varia com k (usa a mesma formulação do TREC_EVAL)
+    for valor_k in k:
+        pd_metricas[f'MRR@{valor_k}'] = mrr_em_k[valor_k]
+    for valor_k in k:
+        pd_metricas[f'AP@{valor_k}'] = ap_em_k[valor_k]
+    # As colunas AP@k são por query; a média de cada coluna é MAP@k.
     pd_metricas[f'MRR'] = mrr_calculados
 
     return pd_metricas
@@ -202,6 +250,10 @@ def metricas(resultado_pesquisa, qrels,
 
 # Funções para plotar métricas
 def histograma_metricas(df, metrica_1='P@10', metrica_2='R@10', metrica_3='MRR@10', metrica_4='nDCG@10', ylim=None, bins=10):
+    import matplotlib.pyplot as plt
+    import seaborn as sns
+    import numpy as np
+
     plt.figure(figsize=(12, 8))
 
     cores_seaborn = sns.color_palette('deep')
@@ -247,6 +299,8 @@ def histograma_metricas(df, metrica_1='P@10', metrica_2='R@10', metrica_3='MRR@1
     plt.show()
 
 def boxplot_metricas(df, metricas=['P@10', 'R@10', 'MRR@10', 'nDCG@10']):
+    import seaborn as sns
+
     df_melted = df.melt(value_vars=metricas, var_name='metric', value_name='value')
 
     plt.figure(figsize=(12, 6))
